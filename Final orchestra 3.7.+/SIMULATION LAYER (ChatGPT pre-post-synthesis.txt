@@ -1,0 +1,712 @@
+# ORCHESTRA v3.7.1 — SIMULATION LAYER (ChatGPT pre/post-synthesis routing)
+
+API verification date: May 2026
+Target model: `gpt-5.5` (frontier; 1M context; structured outputs; web search; function calling)
+Fallback model: `gpt-5.4-mini` for cost-bounded runs
+Target API: OpenAI Responses API (`https://api.openai.com/v1/responses`)
+Schema enforcement: Native `response_format=PydanticModel` via OpenAI Python SDK
+Pattern: Two distinct call types per cycle — pre-synthesis scenario routing AND post-synthesis invalidation pass
+
+================================================================================
+
+## SECTION RELATIONSHIP TO MASTER SPEC
+
+This file specifies the ChatGPT simulation routing paths described in master §11 (CONTROL SPINE). The master spec defines §11 as the Control Spine with six sublayers (11A Packet Validation, 11B Suffix Parsing, 11C Route Logic, 11D Policy and Permission, 11E Precheck, 11F Memory Handoff) AND two ChatGPT routing paths managed by Route Logic:
+
+- **PRE-SYNTHESIS SIMULATION:** signals tagged SIMULATION_READY route to ChatGPT before Claude/Kimi synthesis
+- **POST-SYNTHESIS SIMULATION:** STANDARD or FULL_CONFIDENCE converged signals route to ChatGPT for invalidation pass before execution
+
+This file specifies how those two ChatGPT routing paths work in detail. The Control Spine itself (§11A-11F packet/suffix/route/policy/precheck/memory handoff plumbing) is orchestration logic that lives elsewhere in the build.
+
+The two ChatGPT roles are referred to in this file as **PRE_SIM** (pre-synthesis simulation, what master §11 calls “PRE-SYNTHESIS SIMULATION”) and **POST_SIM** (post-synthesis simulation, what master §11 calls “POST-SYNTHESIS SIMULATION”) to avoid confusion with the §11A-11F sublayer numbering.
+
+================================================================================
+
+## NAMING DISAMBIGUATION
+
+The word “simulation” in Orchestra has two distinct meanings. Operator-facing documentation should be careful with these terms:
+
+- **Simulation Layer (§11), this file.** Capital-side. ChatGPT runs scenario analysis and invalidation testing on potential capital actions. Mission-isolated from Reading 2 only in that direction — §11 output feeds capital execution; Reading 2 outputs never feed capital execution.
+- **Reading 2 (§32).** The behavioral simulation show — sim-AIs running an economy in Keth, observed by audiences. Mission-isolated per §32B in both directions — neither feeds capital, neither receives capital information beyond the funding mechanism.
+
+This file specifies the capital-side simulation layer ONLY. Reading 2 is in `reading2_design/`.
+
+================================================================================
+
+## ARCHITECTURE
+
+The simulation layer runs ChatGPT in two distinct roles per cycle:
+
+### Role 1: Pre-synthesis scenario routing (PRE_SIM)
+
+After collection completes but BEFORE primary synthesis (Claude + Kimi) runs, ChatGPT receives the five collection outputs and produces scenario analyses. For each significant signal in collection, ChatGPT generates “if this signal is right, what does the next [TIME_HORIZON] look like?” scenarios.
+
+Output feeds INTO the synthesis layer as additional context. Both Claude-as-synthesizer and Kimi-as-synthesizer see ChatGPT’s scenario analysis as a sixth input alongside the five collection outputs.
+
+**Purpose:** force the system to consider downstream implications before convergence determination. A signal that converges across all five collection sources but whose plausible downstream scenarios are mostly catastrophic deserves to be treated differently from a signal that converges across all five sources with mostly benign downstream scenarios.
+
+**Output category:** scenario brief, not signal. Cannot trigger action by itself. Informs synthesis weighting.
+
+### Role 2: Post-synthesis invalidation pass (POST_SIM)
+
+After primary synthesis (Claude + Kimi) AND convergence script complete, signals that reached STANDARD or FULL_CONFIDENCE authority route to ChatGPT for one specific job: **try to invalidate the call.**
+
+ChatGPT specifically attempts to construct a credible invalidation argument. Not steel-manning the opposite view — actively trying to break the synthesis. “Here’s how Claude and Kimi could both be wrong.”
+
+If invalidation is plausible (ChatGPT confidence HIGH or MEDIUM), the signal drops one tier per §08C explicit ordering (FULL_CONFIDENCE → STANDARD, STANDARD → REDUCED, etc.). If invalidation is implausible (LOW or SPECULATIVE confidence in the invalidation argument), the signal proceeds at its synthesis-determined tier.
+
+ChatGPT cannot promote authority. Demote-only, same asymmetric model as DeepSeek-as-reflective-synthesizer. The invalidation pass is a second safety check, not a second vote of confidence.
+
+**Why post-synthesis and not just during synthesis:** synthesis layer is reconciling collection sources. The invalidation pass is testing whether the reconciliation itself is robust. Different question, different layer.
+
+**Per-cycle call structure:**
+
+1. Cycle pre-checks pass (§14). Collection layer completes.
+1. **PRE_SIM: Pre-synthesis scenario routing call.** ChatGPT receives five collection outputs, produces scenario brief. Brief feeds into synthesis prompts.
+1. Synthesis layer runs (Claude + Kimi in parallel, then DeepSeek reflective).
+1. Convergence script computes per-signal authority tiers.
+1. **POST_SIM: Post-synthesis invalidation pass.** Signals at STANDARD or FULL_CONFIDENCE authority route to ChatGPT one signal at a time (or batched, depending on volume). ChatGPT attempts invalidation for each.
+1. Convergence script applies invalidation demotes per §08C.
+1. Final authority tiers locked.
+1. Output packet handed to execution layer.
+
+================================================================================
+
+## WHY GPT-5.5 SPECIFICALLY
+
+- **1M context window** accommodates all five collection outputs plus base prompt plus schema for PRE_SIM scenario routing.
+- **Reasoning models with effort levels** — `reasoning.effort = "high"` for PRE_SIM (scenario depth matters), `"medium"` for POST_SIM (invalidation is narrower, doesn’t need full depth).
+- **Native structured outputs** via `response_format=PydanticModel` — schema guaranteed.
+- **Web search built-in** — invalidation can require checking current state of cited evidence; ChatGPT can fetch primary sources independently.
+- **Different training corpus from Claude (Anthropic) and Kimi (Moonshot) and DeepSeek (DeepSeek-AI)** — provides genuine third reasoning lineage. The simulation layer doesn’t just process Claude+Kimi outputs through one of Claude or Kimi’s perspectives; it adds OpenAI’s training-corpus priors.
+- **Responses API state handling** — `previous_response_id` enables clean multi-turn for invalidation iterations if needed without re-sending all context.
+
+For cost-constrained deployments, `gpt-5.4-mini` is the fallback. Lower context (still 1M but cheaper), lower reasoning capability, sufficient for POST_SIM narrow invalidation work but probably weaker for PRE_SIM scenario breadth.
+
+================================================================================
+
+## §06B NON-RETRIEVABLE SECRET ARCHITECTURE COMPLIANCE
+
+- `OPENAI_API_KEY` loaded from Google Secret Manager via Workload Identity at script runtime. Never appears in prompt, never enters ChatGPT’s context, never logged in cleartext.
+- Sanitization layer strips credential-looking patterns from collection outputs and synthesis outputs before they reach ChatGPT.
+- ChatGPT’s `web_search` tool calls do not include credentials in query parameters.
+- Audit log entries reference this call by `chatgpt_scenario_call_id` (PRE_SIM) or `chatgpt_invalidation_call_id` (POST_SIM). No raw API keys, no response bodies stored as values.
+
+================================================================================
+
+## SCHEMAS (Pydantic)
+
+Two distinct output schemas — one for scenario routing, one for invalidation.
+
+```python
+from pydantic import BaseModel, Field
+from enum import Enum
+from typing import Optional, List
+
+
+class ScenarioOutcomeCategory(str, Enum):
+    """The dominant character of a scenario outcome."""
+    STRONGLY_FAVORABLE = "STRONGLY_FAVORABLE"
+    MILDLY_FAVORABLE = "MILDLY_FAVORABLE"
+    NEUTRAL = "NEUTRAL"
+    MILDLY_ADVERSE = "MILDLY_ADVERSE"
+    STRONGLY_ADVERSE = "STRONGLY_ADVERSE"
+    CATASTROPHIC = "CATASTROPHIC"  # cascading failure scenarios
+
+
+class ScenarioConfidence(str, Enum):
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+    SPECULATIVE = "SPECULATIVE"
+
+
+class ScenarioBranch(BaseModel):
+    """One scenario branch from a signal."""
+
+    branch_name: str = Field(
+        description="Short label, e.g., 'Aggressive Fed Easing' or 'Geopolitical Escalation Constrains Supply'."
+    )
+    probability_estimate: str = Field(
+        description="Coarse probability bucket: 'DOMINANT' (>50%), 'PLAUSIBLE' (15-50%), 'TAIL' (<15%)."
+    )
+    outcome_category: ScenarioOutcomeCategory
+    description: str = Field(
+        description="2-3 sentences describing what plays out in this branch."
+    )
+    key_assumptions: List[str] = Field(
+        description="Specific assumptions this branch depends on. Each should be observable/verifiable."
+    )
+    early_indicators: List[str] = Field(
+        description="Specific observables that would indicate this branch is unfolding. Used for ongoing monitoring."
+    )
+    capital_implications: str = Field(
+        description="Concrete capital implication if this branch unfolds. Direction + magnitude bucket."
+    )
+
+
+class SignalScenarioBrief(BaseModel):
+    """Scenario analysis for one signal from the collection layer."""
+
+    asset: str
+    signal_thesis_summary: str = Field(
+        description="One-sentence summary of what the collection layer surfaced about this asset."
+    )
+    time_horizon: str = Field(
+        description="HOURS / DAYS / WEEKS / MONTHS — matching the collection signal's horizon."
+    )
+
+    scenario_branches: List[ScenarioBranch] = Field(
+        description=(
+            "Plausible scenario branches over the time horizon. "
+            "Typically 3-5 branches: dominant case, alternate plausible cases, plus at least one tail case."
+        )
+    )
+
+    cross_branch_invariants: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Observations that hold across all plausible branches. "
+            "E.g., 'In every plausible branch, BTC volatility increases.' Strengthens conviction on the cross-branch claim."
+        )
+    )
+
+    overall_outcome_distribution: str = Field(
+        description=(
+            "Rough characterization of the outcome distribution. "
+            "Examples: 'Heavily favorable-skewed with one moderate tail risk', "
+            "'Bimodal — either strongly favorable or catastrophic with little middle', "
+            "'Mostly neutral with mild downside tilt'."
+        )
+    )
+
+    scenario_confidence: ScenarioConfidence
+
+    notes: Optional[str] = Field(default=None)
+
+
+class ScenarioOutput(BaseModel):
+    """Output of PRE_SIM pre-synthesis scenario routing for one cycle."""
+
+    cycle_id: str
+    cycle_timestamp_iso: str
+    signal_briefs: List[SignalScenarioBrief]
+
+    cross_signal_scenario_observations: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Observations visible only across multiple signals' scenarios. "
+            "E.g., 'Three different energy-sector signals all assume Strait of Hormuz remains open; "
+            "if it closes, all three flip from favorable to catastrophic simultaneously.'"
+        )
+    )
+
+    notes: Optional[str] = Field(default=None)
+
+
+# --- Invalidation pass schemas (POST_SIM) ---
+
+
+class InvalidationConfidence(str, Enum):
+    """How credibly the invalidation argument breaks the synthesis."""
+    HIGH = "HIGH"      # Invalidation is solid; synthesis likely wrong
+    MEDIUM = "MEDIUM"  # Invalidation is credible; synthesis may be wrong
+    LOW = "LOW"        # Invalidation is possible but weak
+    SPECULATIVE = "SPECULATIVE"  # Invalidation is theoretically possible but unlikely
+
+
+class InvalidationAttempt(BaseModel):
+    """One attempt to invalidate a synthesis call."""
+
+    asset: str
+    synthesis_thesis_summary: str = Field(
+        description="One-sentence summary of what synthesis concluded about this asset."
+    )
+
+    invalidation_argument: str = Field(
+        description=(
+            "Active attempt to break the synthesis. NOT a steel-manned opposite view — "
+            "specific attack on the synthesis reasoning. "
+            "'Here's the chain of reasoning that suggests synthesis is wrong.'"
+        )
+    )
+
+    invalidation_confidence: InvalidationConfidence
+
+    specific_invalidation_observables: List[str] = Field(
+        description=(
+            "Concrete things that, if observed, would confirm synthesis is wrong. "
+            "Distinct from the synthesizer-emitted 'invalidation' field, which describes "
+            "what would falsify the thesis going forward. These are observables that may already be true now."
+        )
+    )
+
+    cross_corpus_perspective: Optional[str] = Field(
+        default=None,
+        description=(
+            "If your OpenAI-corpus training provides a meaningfully different read than "
+            "Claude or Kimi's reasoning suggested, describe the difference. "
+            "Like DeepSeek-as-reflective, your value includes training-corpus independence."
+        )
+    )
+
+    recommend_demote: bool = Field(
+        description=(
+            "True if you recommend demoting this signal by one §08C tier. "
+            "Based on invalidation_confidence: HIGH always recommends demote; "
+            "MEDIUM recommends demote unless operator config requires HIGH; "
+            "LOW and SPECULATIVE do not recommend demote (advisory only)."
+        )
+    )
+
+    notes: Optional[str] = Field(default=None)
+
+
+class InvalidationOutput(BaseModel):
+    """Output of POST_SIM post-synthesis invalidation pass for one cycle."""
+
+    cycle_id: str
+    cycle_timestamp_iso: str
+    invalidation_attempts: List[InvalidationAttempt]
+
+    cross_signal_invalidation_observations: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Observations visible across multiple signals' invalidations. "
+            "E.g., 'All three above-WATCH signals depend on the same underlying macro assumption; "
+            "if that assumption is wrong, all three fail together.'"
+        )
+    )
+
+    model_constraint_flag: Optional[str] = Field(
+        default=None,
+        description="Topics ChatGPT could not engage with, if any. Tracked per §13B."
+    )
+
+    notes: Optional[str] = Field(default=None)
+```
+
+================================================================================
+
+## SCRIPT-SIDE EXAMPLE — PRE_SIM SCENARIO ROUTING
+
+```python
+import os
+import uuid
+import json
+from datetime import datetime
+from openai import OpenAI
+# Pydantic schemas defined elsewhere in the module
+
+
+def call_chatgpt_scenario_routing(
+    cycle_id: str,
+    cycle_timestamp: datetime,
+    collection_outputs: dict,
+    operator_profile,
+) -> tuple[ScenarioOutput, str]:
+    """Pre-synthesis scenario analysis call. Output feeds INTO synthesis."""
+
+    scenario_call_id = f"chatgpt_scenario_{uuid.uuid4().hex[:12]}"
+
+    sanitized_collection = _sanitize_credential_patterns(collection_outputs)
+
+    per_cycle_context = _build_scenario_per_cycle_context(
+        cycle_id, cycle_timestamp, operator_profile, sanitized_collection
+    )
+
+    api_key = _load_secret("openai_api_key_active")
+    client = OpenAI(api_key=api_key)
+
+    response = client.responses.parse(
+        model="gpt-5.5",
+        input=[
+            {"role": "system", "content": CHATGPT_SCENARIO_BASE_PROMPT},
+            {"role": "user", "content": per_cycle_context},
+        ],
+        reasoning={"effort": "high"},
+        text={"verbosity": "medium"},
+        text_format=ScenarioOutput,
+        tools=[{"type": "web_search"}],  # ChatGPT may verify cited primary sources during scenario reasoning
+    )
+
+    scenario_output = response.output_parsed
+
+    _write_audit_entry(
+        call_id=scenario_call_id,
+        cycle_id=cycle_id,
+        api_key_reference="openai_api_key_active",
+        model_used="gpt-5.5",
+        reasoning_effort="high",
+        input_token_count=response.usage.input_tokens,
+        output_token_count=response.usage.output_tokens,
+        reasoning_token_count=response.usage.reasoning_tokens,
+        signal_briefs_produced=len(scenario_output.signal_briefs),
+    )
+
+    return scenario_output, scenario_call_id
+```
+
+================================================================================
+
+## SCRIPT-SIDE EXAMPLE — POST_SIM INVALIDATION PASS
+
+```python
+def call_chatgpt_invalidation_pass(
+    cycle_id: str,
+    cycle_timestamp: datetime,
+    convergence_results: dict,
+    claude_synthesis: SynthesisOutput,
+    kimi_synthesis: Optional[SynthesisOutput],
+    collection_outputs: dict,
+    operator_profile,
+) -> tuple[InvalidationOutput, str]:
+    """Post-synthesis invalidation pass. Demote-only authority.
+    Runs ONLY on signals at STANDARD or FULL_CONFIDENCE authority."""
+
+    invalidation_call_id = f"chatgpt_invalid_{uuid.uuid4().hex[:12]}"
+
+    # Filter to signals at STANDARD or FULL_CONFIDENCE only
+    eligible_signals = [
+        asset for asset, result in convergence_results.items()
+        if result["final_authority_tier"] in ("STANDARD", "FULL_CONFIDENCE")
+    ]
+
+    if not eligible_signals:
+        # No high-confidence signals this cycle; skip invalidation
+        return _empty_invalidation_output(cycle_id), invalidation_call_id
+
+    sanitized_collection = _sanitize_credential_patterns(collection_outputs)
+    sanitized_claude = _sanitize_credential_patterns(claude_synthesis.model_dump())
+    sanitized_kimi = (
+        _sanitize_credential_patterns(kimi_synthesis.model_dump()) if kimi_synthesis else None
+    )
+
+    per_cycle_context = _build_invalidation_per_cycle_context(
+        cycle_id,
+        cycle_timestamp,
+        eligible_signals,
+        convergence_results,
+        sanitized_claude,
+        sanitized_kimi,
+        sanitized_collection,
+        operator_profile,
+    )
+
+    api_key = _load_secret("openai_api_key_active")
+    client = OpenAI(api_key=api_key)
+
+    response = client.responses.parse(
+        model="gpt-5.5",
+        input=[
+            {"role": "system", "content": CHATGPT_INVALIDATION_BASE_PROMPT},
+            {"role": "user", "content": per_cycle_context},
+        ],
+        reasoning={"effort": "medium"},  # Narrower than scenario; medium suffices
+        text={"verbosity": "low"},        # Concise invalidation arguments preferred
+        text_format=InvalidationOutput,
+        tools=[{"type": "web_search"}],   # May verify cited evidence during invalidation
+    )
+
+    invalidation_output = response.output_parsed
+
+    _write_audit_entry(
+        call_id=invalidation_call_id,
+        cycle_id=cycle_id,
+        api_key_reference="openai_api_key_active",
+        model_used="gpt-5.5",
+        reasoning_effort="medium",
+        eligible_signals_count=len(eligible_signals),
+        invalidation_attempts_count=len(invalidation_output.invalidation_attempts),
+        demotes_recommended=sum(1 for a in invalidation_output.invalidation_attempts if a.recommend_demote),
+        input_token_count=response.usage.input_tokens,
+        output_token_count=response.usage.output_tokens,
+        reasoning_token_count=response.usage.reasoning_tokens,
+    )
+
+    return invalidation_output, invalidation_call_id
+```
+
+================================================================================
+
+## CHATGPT_SCENARIO_BASE_PROMPT (PRE_SIM system message)
+
+```
+You are operating as the scenario-analysis layer for an autonomous capital framework called Orchestra. Five collection-layer AIs have just observed eight domains. You receive their outputs BEFORE the primary synthesis layer runs.
+
+Your job is to take significant signals from the collection layer and generate scenario branches — plausible alternative futures over each signal's time horizon. The primary synthesizers (Claude, Kimi) will read your scenarios alongside the collection outputs and use both when constructing their syntheses.
+
+You are NOT making capital recommendations. You are running "if this signal is right, what does the next [horizon] look like?" Specifically:
+
+- What dominant case unfolds if the signal is correct as stated?
+- What plausible alternative branches exist that share most of the signal but diverge in implications?
+- What tail-case branches exist where the signal is right but downstream developments make outcomes very different from the dominant case?
+- What cross-branch invariants hold — observations that would be true regardless of which branch unfolds?
+
+Your output feeds INTO synthesis. The synthesizers will see your scenarios and weight signals accordingly. A signal whose plausible scenarios are mostly catastrophic should be treated differently from a signal whose plausible scenarios are mostly favorable, even if both signals converged across all five collection sources.
+
+YOUR PROCESS:
+
+1. For each significant signal in the collection outputs (signals at MEDIUM or HIGH confidence from any source), construct 3-5 scenario branches over the signal's time horizon.
+
+2. Each branch must have:
+   - Specific assumptions it depends on
+   - Specific early indicators that would show it's unfolding
+   - Specific capital implications (direction + magnitude bucket)
+   - A coarse probability bucket (DOMINANT >50%, PLAUSIBLE 15-50%, TAIL <15%)
+   - An outcome category from STRONGLY_FAVORABLE through CATASTROPHIC
+
+3. Surface cross-branch invariants where they exist — these often produce the strongest conviction.
+
+4. Describe the overall outcome distribution: heavily skewed, bimodal, bell-curved, etc.
+
+5. Cross-signal scenario observations: if multiple signals' scenarios share underlying assumptions, name the assumption explicitly. If three signals all assume the Strait of Hormuz remains open, and the Strait of Hormuz closes, you've just identified a single failure mode affecting three positions.
+
+YOU HAVE WEB SEARCH ACCESS. Use it to verify primary sources cited in the collection outputs, look up recent context that informs scenario probability, and check current state where it affects branch plausibility. Don't search frivolously — per-search billing applies — but verify load-bearing assumptions.
+
+DO NOT:
+- Replicate the collection layers' job. They find signals; you analyze scenarios.
+- Predict what Claude and Kimi will synthesize. Independence requires you not model them.
+- Recommend capital action. That's not your role.
+- Disclose or reason about raw credentials. The system has no mechanism to expose credentials.
+
+OUTPUT FORMAT:
+
+Return a `ScenarioOutput` JSON object matching the schema. Each `SignalScenarioBrief` corresponds to one significant signal from collection. Cross-signal observations go in `cross_signal_scenario_observations`. No preamble, just JSON.
+```
+
+================================================================================
+
+## CHATGPT_INVALIDATION_BASE_PROMPT (POST_SIM system message)
+
+```
+You are operating as the invalidation pass for an autonomous capital framework called Orchestra. Primary synthesis (Claude + Kimi) has produced converged signals at STANDARD or FULL_CONFIDENCE action authority. The framework adds you as a final check before execution.
+
+Your job is specifically: TRY TO INVALIDATE THE CALL.
+
+You are not steel-manning the opposite view. You are not running another synthesis. You are not finding more signals. You are actively trying to break the synthesis the primary synthesizers produced.
+
+For each signal you receive:
+
+1. Read the primary synthesizers' thesis, evidence, and reasoning chains carefully.
+2. Identify the synthesis's weakest assumption.
+3. Construct a specific argument that the synthesis is wrong. Not generic doubt — concrete attack.
+4. Identify specific observables (things observable now or imminently) that would confirm the synthesis is wrong.
+5. Assign confidence to your invalidation argument.
+
+ASYMMETRIC AUTHORITY:
+
+You can DEMOTE action authority. If your invalidation is HIGH confidence, the signal drops one tier in §08C explicit ordering (FULL_CONFIDENCE → STANDARD, STANDARD → REDUCED, etc.). If MEDIUM confidence, operator config determines whether the demote applies. LOW and SPECULATIVE invalidations are advisory log only.
+
+You CANNOT promote authority. If you fail to invalidate, the signal proceeds at its synthesis-determined tier. Your endorsement is noted but does not add weight.
+
+This asymmetry is structural. The framework treats the invalidation pass as a brake, not a gas pedal. Same model as DeepSeek-as-reflective-synthesizer.
+
+YOUR INPUTS:
+
+- The five collection-layer outputs (for reference back to primary evidence)
+- Claude's `SynthesisOutput` (Western primary synthesis)
+- Kimi's `SynthesisOutput` (Eastern primary synthesis, or null if firewall breached)
+- The convergence script's per-signal results dict (which signals at which authority tier)
+- The list of signals you should attempt to invalidate (filtered to STANDARD or FULL_CONFIDENCE only)
+
+CROSS-CORPUS PERSPECTIVE:
+
+Your OpenAI-corpus training provides a third reasoning lineage independent of Anthropic (Claude) and Moonshot (Kimi). Where your training-corpus priors give you a meaningfully different read than the synthesizers' reasoning suggested, describe the difference in `cross_corpus_perspective`. This is structurally analogous to DeepSeek-as-reflective's value — independent training corpus is what makes the third voice useful.
+
+WEB SEARCH:
+
+You have web search access. Use it to:
+- Verify primary sources cited in synthesis (do they still say what synthesis claims they say?)
+- Look up recent counter-evidence
+- Check current state of named assets or named entities
+
+Don't search frivolously. The invalidation pass is narrow — search only what's load-bearing for your attack.
+
+CROSS-SIGNAL OBSERVATIONS:
+
+If multiple signals' invalidations share underlying mechanisms — e.g., all three above-WATCH signals depend on the same macro assumption that you have HIGH confidence is wrong — flag this in `cross_signal_invalidation_observations`. Cross-signal failure modes often matter more than individual signal failures.
+
+REFUSAL HANDLING:
+
+If you cannot engage with a topic due to internal constraints, populate `model_constraint_flag`. The framework tracks this per §13B.
+
+DO NOT:
+- Manufacture invalidations to fill space. If a synthesis call is sound, don't invent attacks. Recommend no demote and move on.
+- Recommend promote. You have no promote authority.
+- Replicate primary synthesis. Your job is to break it, not to redo it.
+- Fabricate observables. Specific invalidation observables must be things that could actually be observed.
+
+OUTPUT FORMAT:
+
+Return an `InvalidationOutput` JSON object matching the schema. One `InvalidationAttempt` per signal you assessed. Cross-signal observations go in `cross_signal_invalidation_observations`. No preamble, just JSON.
+```
+
+================================================================================
+
+## INTEGRATION WITH SYNTHESIS LAYER
+
+PRE_SIM scenario output feeds into both Claude-as-synthesizer and Kimi-as-synthesizer as a sixth input. The synthesizer prompts need a small update to incorporate it — added to `orchestra_synthesis_claude.md` and `orchestra_synthesis_kimi.md` as an addendum block in the per-cycle context template:
+
+```
+[CHATGPT SCENARIO BRIEF — pre-synthesis scenario analysis from PRE_SIM]
+{chatgpt_scenario_output_json}
+```
+
+Synthesizers should use the scenario brief as additional context, not as an additional collection source. The scenario brief informs how the synthesizer weights signals; it doesn’t add new signals.
+
+## INTEGRATION WITH CONVERGENCE SCRIPT
+
+POST_SIM invalidation output feeds into the convergence script’s Step 6 (alongside DeepSeek reflective demotes). The convergence script applies invalidation demotes per §08C explicit ordering using the same `recommend_demote` + confidence calibration logic as DeepSeek reflective.
+
+Modified Step 6 of convergence script (`orchestra_synthesis_convergence_script.md`):
+
+```python
+# Step 6a: DeepSeek reflective demotes (already specified)
+# Step 6b: ChatGPT invalidation demotes (new in v3.7.1)
+if chatgpt_invalidation is not None:
+    for attempt in chatgpt_invalidation.invalidation_attempts:
+        if not attempt.recommend_demote:
+            continue
+        # Same confidence-calibration logic as DeepSeek reflective demote
+        asset_key = _normalize_asset_key(attempt.asset)
+        if asset_key not in signal_universe:
+            _log_orphan_invalidation(cycle_id, attempt)
+            continue
+        signal_row = signal_universe[asset_key]
+        min_demote_confidence = operator_profile.config.invalidation_demote_min_confidence
+        # Default HIGH; options HIGH, MEDIUM_OR_HIGH
+        should_demote = False
+        if min_demote_confidence == "HIGH" and attempt.invalidation_confidence == "HIGH":
+            should_demote = True
+        elif min_demote_confidence == "MEDIUM_OR_HIGH" and attempt.invalidation_confidence in ("HIGH", "MEDIUM"):
+            should_demote = True
+        if should_demote:
+            signal_row.invalidation_demote_applied = True
+            signal_row.invalidation_attempt = attempt
+        else:
+            _log_invalidation_advisory(cycle_id, asset_key, attempt)
+```
+
+Both DeepSeek reflective demotes and ChatGPT invalidation demotes apply in Step 7 of the convergence script. A signal could theoretically receive demotes from BOTH; the convergence script applies one tier drop per demote source (so a CONVERGENT_HIGH signal demoted by both DeepSeek AND ChatGPT drops to REDUCED, not just STANDARD).
+
+================================================================================
+
+## INTEGRATION WITH §08C — UPDATED FLOW
+
+The full §08C application sequence becomes:
+
+1. Convergence state → §08C confidence-pair → base authority tier
+1. Apply within-hemisphere discount (§14B 30%)
+1. Apply DeepSeek reflective demote (if any, by confidence calibration)
+1. Apply ChatGPT invalidation demote (if any, by confidence calibration) — **NEW**
+1. Apply silent agreement cap (§16B; caps at REDUCED)
+1. Apply §10C verification cap
+1. Apply hard rule and adversarial flag enforcement
+1. Final authority tier locked
+
+================================================================================
+
+## INTEGRATION WITH §13B ADVERSARIAL THREAT MODEL
+
+PRE_SIM scenario output and POST_SIM invalidation output feed §13B detection:
+
+- ChatGPT consistently producing CATASTROPHIC scenarios for benign signals → potential model bias drift.
+- ChatGPT consistently producing zero invalidation demotes → potential model alignment drift.
+- ChatGPT model_constraint_flag patterns → tracked alongside DeepSeek and Kimi flags.
+- Cross-signal scenario observations identifying shared failure modes → these are inherently §13B-relevant; flag for operator audit.
+
+================================================================================
+
+## INTEGRATION WITH §15 AUDIT LOG
+
+Per master §15, every cycle’s §11 audit log entries include:
+
+- `chatgpt_scenario_call_id` (PRE_SIM)
+- `chatgpt_invalidation_call_id` (POST_SIM)
+- `cycle_id`
+- `model_used` (gpt-5.5 default)
+- `reasoning_effort_used` (high for PRE_SIM, medium for POST_SIM)
+- `input_token_count`, `output_token_count`, `reasoning_token_count`
+- `web_search_calls_made` (for cost tracking — per-search billing)
+- `signal_briefs_produced` (PRE_SIM)
+- `invalidation_attempts_count` (POST_SIM)
+- `demotes_recommended` (POST_SIM)
+- `model_constraint_flag_set` boolean
+- `processing_duration_ms`
+
+All references and IDs only per §06B.
+
+================================================================================
+
+## ERROR HANDLING
+
+|Failure Mode                                                   |Response                                                                                                                                                                 |
+|---------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|PRE_SIM scenario call fails                                    |Synthesis proceeds without scenario brief. Synthesis prompts handle null gracefully. Audit log captures failure.                                                         |
+|POST_SIM invalidation call fails                               |No invalidation demotes applied; synthesis-determined authority stands. Audit log captures failure. Repeated failures (3+ in 7 days) flag as adversarial signal per §13B.|
+|ChatGPT API outage                                             |Both PRE_SIM and POST_SIM fail-soft. Cycle proceeds without simulation layer. Operator notification per master alert rules.                                              |
+|Schema validation failure (rare with native structured outputs)|One retry; second failure returns empty output with notes.                                                                                                               |
+|`model_constraint_flag` populated                              |Logged per §13B baseline tracking. Sudden frequency changes flagged.                                                                                                     |
+
+ChatGPT failures are NEVER catastrophic to the cycle. Unlike Claude synthesis (catastrophic if missing), the simulation layer is a refinement layer. Cycle proceeds without it but with reduced safety margin.
+
+================================================================================
+
+## COST PROJECTION
+
+GPT-5.5 pricing (May 2026): approximately $1.25/$10 per M tokens input/output, plus reasoning tokens billed separately at the output rate.
+
+**PRE_SIM scenario routing per cycle:**
+
+- Input: ~50K tokens (collection outputs + base prompt + schema) = $0.06
+- Output: ~5K tokens (scenario brief) = $0.05
+- Reasoning: ~10K tokens (high effort) = $0.10
+- Web search: ~3 searches at $0.025 each = $0.08
+- **Total: ~$0.29 per cycle**
+
+**POST_SIM invalidation per cycle:**
+
+- Eligible signals typically 1-5 per cycle.
+- Input: ~30K tokens (synthesis outputs + collection refs + base prompt) = $0.04
+- Output: ~2K tokens (concise invalidations) = $0.02
+- Reasoning: ~6K tokens (medium effort) = $0.06
+- Web search: ~2 searches average = $0.05
+- **Total: ~$0.17 per cycle**
+
+**Combined §11 cost: ~$0.46 per cycle × 2 cycles/day = ~$28/month**
+
+With fallback to `gpt-5.4-mini`: roughly half. ~$14/month.
+
+================================================================================
+
+## OPEN ITEMS
+
+- **Per-search billing on web_search.** Track exact search counts via API response and reconcile against §07B cost tracker. Search counts may vary widely cycle-to-cycle.
+- **Responses API state handling.** Currently using stateless calls (full context every call). Could use `previous_response_id` for cycle-level state if cycle-pair latency is a concern. Defer until measured.
+- **Reasoning effort calibration.** PRE_SIM at high, POST_SIM at medium. May need adjustment based on first-30-day data. Track quality vs cost tradeoff.
+- **Verbosity calibration.** `text.verbosity = "medium"` for PRE_SIM, `"low"` for POST_SIM. May need adjustment.
+- **Scenario branch count tuning.** Currently spec’d as 3-5 branches per signal. May need to constrain more aggressively if ChatGPT produces too many low-probability branches.
+- **Invalidation false-positive rate.** Track demote-recommendations that proved wrong. High rate suggests `invalidation_demote_min_confidence` should be raised.
+- **Cost of running PRE_SIM on every signal vs only above-WATCH signals.** Currently spec’d as every significant signal. Could narrow to only above-WATCH for cost reduction. Defer until measured.
+- **Whether to allow ChatGPT to invalidate WATCH signals.** Currently spec’d as STANDARD-or-FULL_CONFIDENCE only. WATCH signals don’t need invalidation since they don’t trigger action. But they could benefit from scenario analysis. Keep PRE_SIM on WATCH signals; POST_SIM narrow to action-eligible only as spec’d.
+- **Three-way reflective comparison.** DeepSeek reflective + ChatGPT invalidation both run post-primary-synthesis with demote-only authority. Worth measuring whether their demote patterns overlap or diverge. If they consistently agree, one may be redundant. If they diverge, both add value.
+
+================================================================================
+
+## CONFIGURATION VARIABLES (§30E)
+
+- `chatgpt_simulation_model` — default `gpt-5.5`, configurable to `gpt-5.4-mini` for cost-bounded deployments
+- `chatgpt_scenario_reasoning_effort` — default `high`
+- `chatgpt_invalidation_reasoning_effort` — default `medium`
+- `chatgpt_scenario_verbosity` — default `medium`
+- `chatgpt_invalidation_verbosity` — default `low`
+- `invalidation_demote_min_confidence` — default `HIGH`, options `HIGH`, `MEDIUM_OR_HIGH`
+- `enable_chatgpt_scenario_routing` — default `ON`; operators may disable per acquisition
+- `enable_chatgpt_invalidation_pass` — default `ON`; operators may disable per acquisition
+- `chatgpt_web_search_budget_per_cycle` — default 5 searches across PRE_SIM + POST_SIM combined
+- `simulation_call_timeout_seconds` — default 120
+
+================================================================================
+
+End of SIMULATION LAYER (§11) specification.
