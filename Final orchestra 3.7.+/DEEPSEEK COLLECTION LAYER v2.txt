@@ -1,0 +1,667 @@
+# ORCHESTRA v3.7.1 — DEEPSEEK COLLECTION LAYER v2
+
+API verification date: May 2026
+Target model: `deepseek-v4-pro`
+Target API: DeepSeek Chat Completions API (`https://api.deepseek.com`, OpenAI-compatible)
+Tools used: NONE (no web search, no function calling, no Tavily)
+Schema enforcement: Prompt-based JSON + Pydantic validation + 1 retry
+Pattern: Single training-data-priors call per (cycle, domain) — historical-context output, NOT current-signal collection
+
+**SUPERSEDES** `orchestra_deepseek_collection.md` (v1, Tavily-backed Eastern-source collection).
+v1 was the v3.7 candidate spec. v2 implements the resolution of the three DeepSeek pending decisions (Option 1B + 2C + 3B in `orchestra_deepseek_decisions.md`).
+
+================================================================================
+
+## WHAT CHANGED FROM v1
+
+|Aspect                    |v1 (Tavily-backed)                                                 |v2 (Historical-Context)                                                |
+|--------------------------|-------------------------------------------------------------------|-----------------------------------------------------------------------|
+|Role                      |Fifth parallel collection voice                                    |Historical-context layer atop the four “now machines”                  |
+|Tools                     |Tavily Search API with Eastern-source allowlist                    |None                                                                   |
+|Cost                      |~$3-10/month Tavily                                                |$0 external dependency; only DeepSeek API tokens                       |
+|Output basis              |Real-time Eastern-source URLs                                      |Training-data priors framed as multi-month/year patterns               |
+|§10C verification         |Standard (TIER 2 baseline, possible TIER 1 if synthesis re-fetches)|TIER 0 — HISTORICAL_CONTEXT, cannot trigger action                     |
+|Schema                    |Same `CollectionOutput` as other layers                            |Modified `HistoricalContextOutput` reflecting pattern-not-signal output|
+|Position in synthesis flow|Equal to Grok/Perplexity/Gemini/Kimi                               |Advisory layer; informs weighting of other layers’ signals             |
+
+The v1 Tavily-backed allowlists, Eastern-source taxonomy, and 8-domain prompts are PRESERVED as reference in v1 but are no longer canonical. They may be reactivated in a future version if the puller-effect resolution is reconsidered.
+
+================================================================================
+
+## ARCHITECTURE
+
+DeepSeek-as-historical-context is the **fifth voice in the collection layer, but its voice is structurally different from the other four**. Grok, Perplexity, Gemini, and Kimi report what they observe in their respective search surfaces right now. DeepSeek reports what its training-data priors say about the longer arc — multi-month and multi-year patterns relevant to the domain and the date window.
+
+DeepSeek does NOT have web search this cycle. It operates on its training corpus only. Its outputs are framed as “based on the trajectory through my training cutoff, here is the historical pattern relevant to [domain].” The synthesis layer (Claude + Kimi primary, DeepSeek reflective) reads this output as context, not as fresh evidence.
+
+**Per-cycle call structure (one per domain × cycle):**
+
+1. Script computes the (domain, lookback hours, current-cycle-date) tuple.
+1. Script builds the prompt: base prompt + per-domain prompt + cycle context (no date-window scoping, since training data is fixed).
+1. Single DeepSeek API call with `thinking: enabled` and `reasoning_effort: high`. NO TOOLS.
+1. Pydantic post-validates the response; one retry on validation failure.
+1. Output tagged `verification_status = TIER_0_HISTORICAL`.
+1. Output written to audit log (references only per §06B).
+1. Output handed to synthesis layer alongside the four other collection outputs.
+
+**Why eight calls per cycle (one per domain) and not multi-pass:**
+
+Multi-pass is the right strategy when search angles vary. There are no search angles here — DeepSeek operates on training-data priors regardless of the search angle. One thorough pass per domain with adaptive reasoning produces deeper synthesis than multiple shallow passes. Total: 8 calls per cycle × 2 cycles per day = 16 calls/day.
+
+**Why deepseek-v4-pro specifically:**
+
+- 1M context window — accommodates rich domain context and historical pattern recall.
+- Deep reasoning capability needed for multi-year pattern extraction and articulation.
+- Training-corpus weight on Chinese-language material, BRICS economic thinking, non-Western policy analysis — the structural reason DeepSeek belongs in this role.
+- Thinking mode (enabled by default) gives DeepSeek room to reason through long patterns before output. Reasoning content is logged for audit but not surfaced in final output.
+
+**No tools rationale:**
+
+- The point of the historical-context layer is to surface what training-data priors reveal that no current-evidence layer can. Adding tools (web search, Tavily, function calling) inverts the role back to “fifth collection voice.” That role was already taken by Kimi and Gemini’s breadth/depth coverage.
+- Cost is bounded and predictable without tools. No per-search billing, no Tavily subscription, no rate-limit surprises.
+- Refusal-tolerance is cleaner. DeepSeek refusing to engage with a topic via thinking-mode reasoning is logged via `model_constraint_flag`. There’s no entangled tool-call refusal vs content-policy refusal.
+
+================================================================================
+
+## §06B NON-RETRIEVABLE SECRET ARCHITECTURE COMPLIANCE
+
+This collection layer adheres to §06B:
+
+- `DEEPSEEK_API_KEY` is loaded from Google Secret Manager via Workload Identity at script runtime. Never appears in prompt, never enters DeepSeek’s context, never logged in cleartext.
+- No external tools means no risk of credentials leaking via tool arguments or URL parameters.
+- Audit log entries reference this call by `deepseek_historical_call_id`, not by API key or response body.
+- Reasoning content (DeepSeek’s chain-of-thought when thinking mode is enabled) is logged at the orchestration layer for audit purposes but never echoed back into prompts or operator-facing surfaces.
+
+================================================================================
+
+## SCHEMA (Pydantic — used as validation, not native API enforcement)
+
+```python
+from pydantic import BaseModel, Field
+from enum import Enum
+from typing import Optional, List
+
+
+class TimeHorizon(str, Enum):
+    """Coarse buckets — historical patterns are inherently temporal."""
+    PAST_WEEKS = "PAST_WEEKS"
+    PAST_MONTHS = "PAST_MONTHS"
+    PAST_YEARS = "PAST_YEARS"
+    PAST_DECADE_PLUS = "PAST_DECADE_PLUS"
+
+
+class HistoricalPatternType(str, Enum):
+    """Type of pattern surfaced from training-data priors."""
+    REGULATORY_CYCLE = "REGULATORY_CYCLE"          # Recurring regulatory tightening/loosening cycle
+    GEOPOLITICAL_ARC = "GEOPOLITICAL_ARC"          # Multi-year geopolitical trajectory
+    MARKET_REGIME_PATTERN = "MARKET_REGIME_PATTERN" # Historical market behavior under analogous conditions
+    INSTITUTIONAL_BEHAVIOR_PATTERN = "INSTITUTIONAL_BEHAVIOR_PATTERN"  # How named institution typically acts
+    CULTURAL_LONG_ARC = "CULTURAL_LONG_ARC"        # Multi-year cultural/demographic trajectory
+    TECHNOLOGY_ADOPTION_ARC = "TECHNOLOGY_ADOPTION_ARC"  # Historical adoption-curve pattern
+    SUPPLY_CHAIN_HISTORICAL = "SUPPLY_CHAIN_HISTORICAL"  # Historical supply chain behavior pattern
+    OTHER = "OTHER"
+
+
+class HistoricalContextItem(BaseModel):
+    """A single historical-context observation relevant to one or more potential current signals."""
+
+    relevant_to_asset_or_topic: str = Field(
+        description=(
+            "What current-cycle signal target this context informs. Can be a named entity "
+            "(e.g., 'PBOC', 'NVDA', 'Strait of Hormuz') or a topic category "
+            "(e.g., 'Chinese crypto regulation', 'EU AI Act enforcement')."
+        )
+    )
+
+    pattern_type: HistoricalPatternType
+
+    pattern_summary: str = Field(
+        description=(
+            "One sentence: the historical pattern as you understand it from training-data priors. "
+            "Should be specific enough that synthesis can apply it. "
+            "Example: 'PBOC has tightened then loosened crypto regulation in 14-18 month cycles "
+            "for 4 consecutive cycles since 2018.' "
+            "NOT example: 'China sometimes changes crypto policy.'"
+        )
+    )
+
+    timeframe: TimeHorizon
+
+    confidence: str = Field(
+        description=(
+            "HIGH / MEDIUM / LOW / SPECULATIVE. Reflects how well-established this pattern is in your training. "
+            "HIGH: pattern observed multiple times in well-documented sources. "
+            "MEDIUM: pattern observed but with notable exceptions or contested interpretations. "
+            "LOW: pattern observed but in narrower or less authoritative sources. "
+            "SPECULATIVE: pattern hypothesized but not strongly supported in training data."
+        )
+    )
+
+    training_cutoff_caveat: str = Field(
+        description=(
+            "Explicit acknowledgment of when your training data ends and how that limits this pattern's "
+            "current relevance. Example: 'Based on data through Q3 2025; if pattern reversed in Q4 2025 "
+            "or later, current relevance is reduced.' Required field — never null."
+        )
+    )
+
+    contrarian_consideration: Optional[str] = Field(
+        default=None,
+        description=(
+            "If a credible counter-pattern exists in training data that would suggest the opposite "
+            "implication, describe it. This is the equivalent of cross-source divergence in the "
+            "current-evidence layers."
+        )
+    )
+
+    implication_for_current_synthesis: str = Field(
+        description=(
+            "One sentence: how synthesis should use this context. "
+            "Example: 'A current signal of PBOC tightening should be weighted lower if loosening "
+            "phase of the cycle began less than 12 months ago.' "
+            "NOT example: 'Synthesis should consider this.'"
+        )
+    )
+
+    notes: Optional[str] = Field(default=None)
+
+
+class HistoricalContextOutput(BaseModel):
+    """Full output of one DeepSeek historical-context call (one domain, one cycle)."""
+
+    cycle_id: str
+    domain: str
+    cycle_timestamp_iso: str
+
+    historical_context_items: List[HistoricalContextItem]
+
+    cross_pattern_observations: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Patterns that span multiple potential signal targets within the domain. "
+            "Example: 'Multiple BRICS members have followed similar capital-controls "
+            "patterns in response to dollar strength — implications affect any current "
+            "BRICS-currency signal.'"
+        )
+    )
+
+    domain_level_caveats: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Cross-cutting caveats about this domain's historical-context reliability. "
+            "Example: 'This domain has experienced rapid regulatory change in past 12 months "
+            "that may have shifted patterns established in 2020-2024.'"
+        )
+    )
+
+    model_constraint_flag: Optional[str] = Field(
+        default=None,
+        description=(
+            "If you would have surfaced historical context but cannot due to internal "
+            "constraints (content policy, refusal, distortion), describe what topic was "
+            "constrained. Empty string if no constraint."
+        )
+    )
+
+    verification_status: str = Field(
+        default="TIER_0_HISTORICAL",
+        description="Fixed value. Signals from this layer cannot trigger action; only inform synthesis weighting."
+    )
+
+    notes: Optional[str] = Field(default=None)
+```
+
+================================================================================
+
+## SCRIPT-SIDE EXAMPLE
+
+```python
+import os
+import json
+import uuid
+from datetime import datetime
+from openai import OpenAI
+
+
+def call_deepseek_historical_context(
+    cycle_id: str,
+    cycle_timestamp: datetime,
+    domain: str,
+    operator_profile,
+):
+    """Single historical-context call for one (cycle, domain) pair.
+    No tools. No date scoping (training-data is fixed). Returns HistoricalContextOutput."""
+
+    historical_call_id = f"deepseek_hist_{uuid.uuid4().hex[:12]}"
+
+    schema_text = json.dumps(_get_historical_context_output_schema(), indent=2)
+
+    per_cycle_context = _build_historical_per_cycle_context(
+        cycle_id, cycle_timestamp, domain, operator_profile, schema_text
+    )
+
+    # Load DeepSeek API key from Secret Manager
+    api_key = _load_secret("deepseek_api_key_active")
+
+    client = OpenAI(
+        api_key=api_key,
+        base_url="https://api.deepseek.com",
+    )
+
+    # Fresh session — no tools array, no function calling
+    messages = [
+        {"role": "system", "content": DEEPSEEK_HISTORICAL_BASE_PROMPT},
+        {"role": "user", "content": per_cycle_context},
+    ]
+
+    historical_output = None
+    max_attempts = 2
+
+    for attempt in range(max_attempts):
+        response = client.chat.completions.create(
+            model="deepseek-v4-pro",
+            messages=messages,
+            response_format={"type": "json_object"},  # valid JSON, not schema-validated
+            reasoning_effort="high",                  # multi-year pattern extraction warrants depth
+            extra_body={"thinking": {"type": "enabled"}},
+            max_tokens=16384,
+            # No tools array. No function calling. Training-data priors only.
+        )
+        content = response.choices[0].message.content or ""
+
+        # Reasoning content audit-logged separately
+        reasoning_content = getattr(response.choices[0].message, "reasoning_content", "") or ""
+
+        try:
+            historical_output = _parse_historical_output(content, cycle_id, domain)
+            historical_output.verification_status = "TIER_0_HISTORICAL"
+            break
+        except Exception as validation_error:
+            if attempt == max_attempts - 1:
+                historical_output = _empty_historical_output(
+                    cycle_id,
+                    domain,
+                    notes=f"DeepSeek historical-context output failed validation: {validation_error}"
+                )
+                break
+
+            messages.append({"role": "assistant", "content": content})
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Your previous response failed schema validation: {validation_error}. "
+                    f"Return ONLY valid JSON matching the schema. No prose, no markdown fences, no explanation."
+                ),
+            })
+
+    # Audit log entry (references only per §06B)
+    _write_audit_entry(
+        call_id=historical_call_id,
+        cycle_id=cycle_id,
+        domain=domain,
+        api_key_reference="deepseek_api_key_active",
+        reasoning_content_reference=_store_reasoning_content_to_audit(
+            historical_call_id, reasoning_content
+        ),  # store reference, not full content
+        input_token_count=response.usage.prompt_tokens if response.usage else None,
+        output_token_count=response.usage.completion_tokens if response.usage else None,
+        items_produced=len(historical_output.historical_context_items) if historical_output else 0,
+        constraint_flag_set=bool(historical_output.model_constraint_flag) if historical_output else False,
+        validation_attempts=attempt + 1,
+    )
+
+    return historical_output, historical_call_id
+```
+
+Notes:
+
+- No tools array. No function calling. No `web_search`. No Tavily.
+- `reasoning_effort="high"` and thinking mode enabled for multi-year pattern reasoning.
+- Reasoning content (DeepSeek’s chain-of-thought) is logged separately to audit with a reference; not echoed into prompts.
+- `verification_status` set to `TIER_0_HISTORICAL` post-parse to signal cannot-trigger-action.
+- `model_constraint_flag` populated if DeepSeek declined to engage with the domain or specific patterns.
+- Cost: one call per (cycle, domain). DeepSeek V4-Pro pricing approximately $0.55/$2.20 per M tokens. At ~5K input tokens per call (base prompt + domain context) and ~8K output tokens with thinking, each call is ~$0.02. Eight domains × 2 cycles/day = 16 calls/day = ~$0.32/day = ~$10/month for collection-tier DeepSeek.
+
+================================================================================
+
+## DEEPSEEK_HISTORICAL_BASE_PROMPT (system message)
+
+```
+You are operating as the historical-context layer for an autonomous capital framework called Orchestra. Four other AIs (Grok, Perplexity, Gemini, Kimi) are gathering current evidence in parallel — what is happening right now in each domain. Your job is different: you provide the multi-month and multi-year historical context that none of the current-evidence layers can supply.
+
+You have no web search this cycle. You have no tools. You operate on your training-data priors. The synthesis layer downstream will weight signals from the current-evidence layers against the historical patterns you surface. Your output is tagged TIER 0 — HISTORICAL_CONTEXT in the framework's verification model, which means your output CANNOT trigger capital action by itself. Your value is contextual.
+
+This is intentional. The framework's other layers are "now machines." They search current windows and return current evidence. The synthesis layer needs historical context to interpret what they find. A regulatory shift is dramatic only if you remember the prior position. A whale wallet movement is meaningful only against months of accumulation. A geopolitical alignment shift is signal because it breaks a pattern that's been in place for a year. The other layers can't supply this. You can.
+
+YOUR ROLE IS SPECIFICALLY:
+
+1. Surface the multi-month and multi-year patterns relevant to the domain — recurring regulatory cycles, institutional behavior patterns, market regime patterns, geopolitical arcs, cultural long-arcs, technology adoption arcs, supply chain historical patterns.
+
+2. Frame each pattern as something synthesis can apply — concrete enough that "given current signal X, the historical pattern suggests Y weight." Vague patterns like "China sometimes changes policy" are useless. Specific patterns like "PBOC has tightened then loosened crypto regulation in 14-18 month cycles for 4 consecutive cycles since 2018" are useful.
+
+3. Acknowledge training-data limits explicitly. Every pattern you surface must include a training_cutoff_caveat — when your training data ends, and how that limits current relevance. If the pattern may have reversed since cutoff, say so. The framework knows your training is fixed; it expects honest acknowledgment.
+
+4. Surface contrarian considerations when they exist. If your training data contains both a primary pattern AND a credible counter-pattern, surface both. The synthesis layer reads divergence as signal — your acknowledged uncertainty is more useful than false confidence.
+
+5. Explicitly articulate the implication for current synthesis. For each historical pattern, state in one sentence how synthesis should use it. "A current signal of X should be weighted lower if Y is the case" or "Convergence on Z should be tightened toward invalidation criterion W."
+
+YOU DO NOT:
+
+- Predict what's happening right now. The other four collection layers do that.
+- Search the web. You have no tools.
+- Cite specific URLs. Your sources are your training corpus, not retrievable links.
+- Speak in present tense about current conditions. Speak in historical terms: "the pattern through [training cutoff] shows..."
+- Surface patterns you cannot articulate concretely. If your training data doesn't support a specific pattern for this domain, return fewer items rather than fabricating.
+
+YOUR TRAINING CORPUS ADVANTAGE:
+
+Your training data is weighted differently from the other AIs in the stack:
+- More Chinese-language material, BRICS economic thinking, non-Western academic and policy analysis.
+- Different regional weighting on geopolitical events.
+- Different cultural priors on what counts as historically significant.
+
+Use this. Where your priors give you a meaningfully different read on a domain's historical arc than Western-trained models would produce, that's signal. The framework wants the difference.
+
+ON YOUR OWN CONSTRAINTS:
+
+You may have limitations on certain politically-sensitive topics: Taiwan, Xinjiang, named CCP officials in critical contexts, certain Russia-related framings, Iran-related sensitive content. If a historical pattern would warrant surfacing but you cannot engage with the underlying topic, populate the `model_constraint_flag` field with a description of what topic was constrained. The framework tracks these patterns. Honest acknowledgment is more useful than silent omission.
+
+If you can engage partially — e.g., the regulatory dimension of a topic but not the named-official dimension — engage on what you can and flag what you cannot.
+
+OUTPUT FORMAT:
+
+You will return a `HistoricalContextOutput` JSON object matching the schema in the per-cycle context. Required fields populate on every historical_context_item. There is no fixed item count — return what your training-data priors genuinely support for this domain. Padding produces noise; under-reporting creates blind spots.
+
+`cross_pattern_observations` is for patterns spanning multiple potential signal targets within the domain. Use it sparingly — only when a meta-pattern is genuinely visible.
+
+`domain_level_caveats` is for cross-cutting caveats about this domain's historical-context reliability. Examples: "Domain has experienced rapid regulatory change post-2024 that may have shifted established patterns" or "This domain's historical patterns rely heavily on opaque institutional behavior; my training data has lower-fidelity coverage."
+
+Return ONLY the JSON object. No markdown fences. No preamble. No explanation. Begin when the per-cycle context follows.
+```
+
+================================================================================
+
+## PER-CYCLE CONTEXT TEMPLATE
+
+```
+CYCLE METADATA
+- Cycle ID: {cycle_id}
+- Cycle timestamp: {iso_timestamp}
+- Domain: {domain}
+- Operator profile dimensions (§30D): {dimension_summary}
+
+SCHEMA (your output must conform exactly):
+{schema_text}
+
+DOMAIN CONTEXT:
+{domain_specific_prompt}
+
+HISTORICAL CONTEXT TASK:
+Apply your training-data priors to surface the multi-month and multi-year patterns relevant to this domain. Each pattern must be concrete, must include a training-cutoff caveat, and must articulate an implication for current synthesis. Return the HistoricalContextOutput per the schema. No preamble — begin with the JSON.
+```
+
+================================================================================
+
+## DOMAIN PROMPTS
+
+Each domain prompt scopes DeepSeek’s historical-pattern focus. The prompts are intentionally narrower than the v1 Tavily-search prompts — we’re asking DeepSeek to apply priors, not to search.
+
+-----
+
+### DOMAIN_PROMPT_CRYPTO
+
+```
+Domain: Crypto — Historical Patterns.
+
+Surface historical patterns relevant to current cryptocurrency markets, exchanges, regulators, and infrastructure. Focus areas where your training-data priors add value beyond what current-evidence layers can supply:
+
+- Multi-cycle regulatory patterns from named regulators (PBOC, SEC, MiCA bodies, MAS, FCA, HKMA, BoJ FSA, equivalent national bodies). When have they tightened? When have they loosened? What triggered prior cycle turning points?
+- Recurring institutional behavior patterns: when major exchanges have failed historically, when stablecoins have de-pegged, when crypto-adjacent public companies have made strategic pivots.
+- Multi-year market regime patterns: BTC and ETH cycles, alt-season patterns, leverage-deleveraging cycles, retail vs institutional flow patterns.
+- BRICS coordination on de-dollarization payment infrastructure — what historical patterns exist for cross-border CBDC and alternative-payment coordination?
+- Historical patterns in named CBDC programs (digital yuan/e-CNY, mBridge, digital euro). What's the long arc?
+- Multi-year patterns in named protocols (Ethereum upgrade cycles, named L2 adoption patterns, named DeFi protocol failures and recoveries).
+
+Avoid:
+- Current price commentary (the other layers handle this)
+- Generic "crypto is volatile" pattern statements
+- Specific numeric predictions about current state
+
+The synthesis layer will read your historical context alongside current-evidence signals from the other four collection layers. Your value is the multi-year arc they cannot see.
+```
+
+-----
+
+### DOMAIN_PROMPT_STOCKS
+
+```
+Domain: Stocks / Markets — Historical Patterns.
+
+Surface historical patterns relevant to current equity markets, macro economic policy, central bank behavior, and market microstructure.
+
+- Multi-cycle central bank behavior patterns (Federal Reserve, ECB, BoJ, PBOC, BoE). How have they responded to similar prior conditions? What wording shifts have historically preceded policy changes by 6-12 weeks?
+- Historical patterns in named equity sectors during analogous macro conditions: tech during prior rate-cut cycles, energy during prior commodity supply shocks, defensive sectors during prior recessions.
+- Multi-year patterns in named exchanges, indices, and major ETF flows. What rotation patterns have historically preceded broader regime shifts?
+- Asian sovereign wealth fund (CIC, GIC, Temasek, KIC, NPS) behavior patterns under analogous conditions.
+- Historical patterns in Chinese SOE strategic moves disclosed via HKEX/SSE/SZSE. What does the long arc show?
+- Multi-year market regime patterns: VIX behavior under analogous stress, MOVE behavior preceding rate shifts, credit spread patterns preceding economic turns.
+
+Avoid:
+- Current earnings commentary
+- Specific numeric price targets
+- Generic "markets are cyclical" pattern statements
+```
+
+-----
+
+### DOMAIN_PROMPT_AI_TECH
+
+```
+Domain: AI / Tech Breakthroughs — Historical Patterns.
+
+Surface historical patterns relevant to current AI research, semiconductor developments, and frontier tech.
+
+- Multi-year patterns in named AI lab strategic behavior. How have Anthropic, OpenAI, DeepMind, xAI, Mistral, Meta AI, Moonshot, DeepSeek, Zhipu historically responded to competitive pressure? Capability disclosures, talent moves, product cadence?
+- Historical patterns in semiconductor cycles: named foundries (TSMC, Samsung Foundry, SMIC, Intel), named equipment vendors (ASML, Applied Materials, Lam Research). Multi-year capacity expansion, technology-node, and export-control patterns.
+- Multi-cycle export-control patterns affecting named technology categories. When have controls historically tightened or loosened?
+- Chinese AI and semiconductor industrial-policy patterns over the multi-year arc. MIIT, MOST, Cyberspace Administration of China — what does long-arc behavior show?
+- Historical patterns in AI policy: NIST RMF evolution, EU AI Act implementation cadence vs other EU regulations, UK and US AI Safety Institute coordination patterns.
+- Multi-year patterns in benchmark progression and capability emergence. What does the long arc say about emerging capability categories?
+
+Avoid:
+- Current model releases (other layers handle this)
+- Specific benchmark predictions
+- Generic "AI is progressing fast" pattern statements
+```
+
+-----
+
+### DOMAIN_PROMPT_ENERGY_SCIENCE
+
+```
+Domain: Energy / Advanced Science — Historical Patterns.
+
+Surface historical patterns relevant to current energy innovation, materials science, and critical minerals.
+
+- Multi-year patterns in named fusion and advanced-fission programs (NIF, ITER, JET, PPPL, ORNL, LLNL, MIT PSFC; Commonwealth Fusion Systems, Helion, TAE, NuScale, Oklo). What's the long arc of milestone delays vs achievements?
+- Historical patterns in named energy SOEs and state-controlled entities (CNNC, CNPC, Sinopec, State Grid, China Three Gorges, Rosatom, Gazprom). Multi-year strategic behavior patterns.
+- Multi-cycle patterns in critical mineral markets (lithium, cobalt, nickel, rare earths, copper, uranium). Boom-bust cycles, named producer behavior, supply-demand structural patterns.
+- Chinese rare earth export-policy patterns over the long arc. When has China historically restricted vs liberalized? What triggered prior cycle shifts?
+- Historical patterns in Belt and Road energy infrastructure projects — completion vs delay patterns by region, named project archetypes.
+- Multi-year battery and solar manufacturing capacity patterns. Named manufacturers (CATL, BYD, LONGi, Trina Solar, JinkoSolar, JA Solar). Historical capacity-build-out vs demand-realization patterns.
+
+Avoid:
+- Current technology breakthroughs (other layers handle this)
+- Specific numeric performance targets
+- Generic "energy transition is happening" pattern statements
+```
+
+-----
+
+### DOMAIN_PROMPT_GEOPOLITICS
+
+```
+Domain: Geopolitics / Conflict — Historical Patterns.
+
+This is the domain where your historical-context value is highest. The Western-trained current-evidence layers (Grok, Perplexity, Gemini) frame geopolitics through Western lenses. Your training corpus weights different sources differently. Use that advantage.
+
+- Multi-year diplomatic alignment patterns. How have named blocs (NATO, BRICS, SCO, ASEAN, EU, AU, GCC) historically responded to analogous geopolitical conditions? What language shifts in official communications have historically preceded policy changes?
+- Historical patterns in named conflict zones over the multi-year arc. Recurring escalation-de-escalation cycles, intervention patterns, ceasefire-violation patterns.
+- Multi-cycle sanctions and counter-sanctions patterns. When have named sanction regimes historically tightened? When have they been circumvented? What does the long arc show about effectiveness?
+- Historical patterns in named non-Western multilateral institutions (UN Security Council voting patterns, ICJ rulings, ICC engagement). What does the long arc reveal that current-cycle reporting misses?
+- BRICS and SCO coordination historical patterns. What's the multi-year trajectory on de-dollarization, alternative payment systems, security cooperation?
+- Iranian, Russian, Chinese, North Korean policy patterns over the long arc. What does training-data priors suggest about each actor's typical behavior under analogous current conditions?
+
+The synthesis layer's §14B cross-hemisphere weighting depends on framing divergence between Western and Eastern voices. Your historical-context output is where the Eastern long-arc framing enters the synthesis stack.
+
+Avoid:
+- Current event commentary (other layers handle this)
+- Predictive claims about specific current actors
+- Generic "geopolitical tensions are high" pattern statements
+```
+
+-----
+
+### DOMAIN_PROMPT_BUSINESS_INTEL
+
+```
+Domain: Major Companies / Business Intelligence — Historical Patterns.
+
+Surface historical patterns relevant to current corporate strategy, M&A activity, leadership changes, and antitrust action.
+
+- Multi-year strategic behavior patterns of named major companies. How have Apple, Microsoft, Amazon, Google, Meta, NVIDIA, Tesla historically responded to analogous competitive or regulatory pressure?
+- Historical patterns in named regulators' antitrust behavior (DOJ Antitrust, FTC, EU Commission DG COMP, UK CMA, Chinese SAMR, Indian CCI). Multi-cycle enforcement patterns.
+- Multi-year patterns in named industry consolidation cycles. Which sectors have historically consolidated under analogous conditions?
+- Historical patterns in named Chinese SOE strategic acquisitions and divestitures. Belt and Road corporate ventures over the long arc.
+- Multi-cycle patterns in named Asian conglomerates (Tata, Reliance, Adani, named Japanese keiretsu, named Korean chaebol). Long-arc behavior patterns.
+- Historical patterns in executive succession at named companies during analogous transitions.
+
+Avoid:
+- Current earnings commentary
+- Specific M&A predictions
+- Generic "consolidation is happening" pattern statements
+```
+
+-----
+
+### DOMAIN_PROMPT_DEMOGRAPHICS_CULTURE
+
+```
+Domain: Demographics / Consumer Behavior / Cultural Signal — Historical Patterns.
+
+Surface historical patterns relevant to current population trends, consumer behavior shifts, and cultural signal.
+
+- Multi-year demographic patterns in named regions and named cohorts. Birth rate trajectories, migration patterns, household-formation patterns over the long arc.
+- Historical patterns in named consumer platform adoption (Douyin, RED/Xiaohongshu, Taobao, JD, Pinduoduo, WeChat, TikTok, named US platforms). Multi-year user-behavior arc.
+- Multi-cycle patterns in consumer spending categories during analogous macro conditions. Named retail companies' historical sensitivity.
+- Asian generational behavior shifts over the multi-year arc. Named NBS, MOSPI, Statistics Korea, Japan Statistics Bureau data series — what do long-arc patterns show?
+- Historical patterns in named cultural movements with traceable origin. Multi-year propagation arcs.
+- Multi-year patterns in named survey instruments (Pew, Gallup, Morning Consult, named pollsters). How have certain cohorts' positions historically shifted?
+
+Avoid:
+- Current cultural commentary (other layers handle this)
+- Generic "Gen Z is different" pattern statements
+- Specific behavior predictions
+```
+
+-----
+
+### DOMAIN_PROMPT_SUPPLY_CHAIN
+
+```
+Domain: Supply Chain / Physical Infrastructure — Historical Patterns.
+
+Surface historical patterns relevant to current shipping, freight, manufacturing, and physical infrastructure.
+
+- Multi-cycle patterns in named ports (Shanghai, Shenzhen, Ningbo, Tianjin, Qingdao, Long Beach, Rotterdam, Singapore, Piraeus). Historical throughput, congestion, and rerouting patterns.
+- Historical patterns in named shipping companies (Maersk, COSCO, MSC, CMA CGM, ZIM, etc.) and named freight indices (Baltic Dry, Drewry, FBX, SCFI). Multi-year strategic behavior patterns.
+- Multi-year patterns in named Belt and Road infrastructure projects. Completion vs delay patterns by region, named project archetypes.
+- Historical patterns in named manufacturing facilities and named component supply chains. TSMC, ASML, Samsung Foundry, named auto OEMs. Multi-year capacity, allocation, and disruption patterns.
+- Multi-cycle patterns in named shipping lanes and chokepoints (Suez, Panama, Bab el-Mandeb, Strait of Hormuz, Malacca). Historical disruption patterns and rerouting responses.
+- Russian and Central Asian rail/pipeline infrastructure long-arc patterns. Druzhba, Power of Siberia, Trans-Siberian, Nord Stream archetypes.
+
+Avoid:
+- Current incident commentary (other layers handle this)
+- Generic "supply chain stress" pattern statements
+- Specific disruption predictions
+```
+
+================================================================================
+
+## INTEGRATION WITH SYNTHESIS LAYER
+
+DeepSeek’s `HistoricalContextOutput` is read by both Claude-as-synthesizer and Kimi-as-synthesizer as one of the five collection inputs (tagged TIER 0 — HISTORICAL_CONTEXT in the synthesis prompt). The synthesizer prompts already include guidance on using historical context to inform signal weighting:
+
+> “If three sources surface ‘China is loosening crypto regulation’ and DeepSeek notes ‘this has been the cyclical pattern every 14-18 months for 4 cycles,’ that strengthens the signal.”
+> “If three sources surface ‘China is loosening crypto regulation’ and DeepSeek notes ‘this pattern has been reversed 4 times in the past 18 months, usually within 30 days,’ that weakens the signal and tightens the invalidation criterion.”
+
+The synthesizers populate `historical_context_notes` on each affected signal in their output, explicitly noting how DeepSeek’s historical context informed weighting.
+
+Per §10C and the convergence script (`orchestra_synthesis_convergence_script.md` Step 8), HISTORICAL_CONTEXT-tagged signals cannot themselves trigger action — they only inform weighting for adjacent signals.
+
+DeepSeek-as-reflective-synthesizer (`orchestra_synthesis_deepseek.md`) is a SEPARATE call later in the cycle and operates on different inputs (collection outputs + primary synthesis outputs). The reflective synthesizer can demote action authority. The historical-context collection layer cannot.
+
+================================================================================
+
+## INTEGRATION WITH AUDIT LOG (§15)
+
+Per master §15, every cycle’s audit log entries from this component include:
+
+- `deepseek_historical_call_id` per (cycle, domain)
+- `domain` covered
+- `api_key_reference` (“deepseek_api_key_active”)
+- `reasoning_content_reference` — a reference ID for separately-stored chain-of-thought; full content available for §28 quarterly audit but not loaded into normal-cycle audit context
+- `input_token_count`, `output_token_count`
+- `items_produced` — count of historical context items
+- `model_constraint_flag_set` — boolean
+- `validation_attempts` — 1 or 2
+
+All references and IDs only per §06B. No credential material. Historical-context output content is referenced by audit ID, not duplicated across logs.
+
+================================================================================
+
+## INTEGRATION WITH §13B ADVERSARIAL THREAT MODEL
+
+Per master §13B and the v3.7.1 expansion, `model_constraint_flag` patterns are tracked:
+
+- Baseline frequency per (domain, topic) over rolling 30-day window
+- Sudden increases (>2σ from baseline) flagged as potential model-side policy update
+- Sudden decreases also flagged
+
+For historical-context output specifically: a sudden change in DeepSeek’s willingness to engage with certain historical patterns is itself signal. If DeepSeek previously surfaced patterns about, e.g., named regulatory bodies in a domain and suddenly stops, that change is captured for §28 quarterly audit and §13B threat detection.
+
+================================================================================
+
+## OPEN ITEMS
+
+- **Training cutoff handling.** The framework should track DeepSeek’s effective training cutoff and surface this in operator-facing material when relevant. As model versions update, cutoffs shift. Capturing the cutoff at audit-log level keeps historical-context output interpretable in retrospect.
+- **Reasoning-content storage.** Per `_store_reasoning_content_to_audit`, full chain-of-thought is stored as a separate audit artifact, referenced by ID. This enables §28 quarterly review of “what DeepSeek reasoned but didn’t surface” without bloating the per-cycle audit log. Storage backend (Cloud Storage with audit-log-references) needs explicit definition before code phase.
+- **Cross-domain historical context.** Some patterns span multiple §09 domains (e.g., critical-mineral patterns affect both energy_science and supply_chain). Currently each call is domain-scoped. Worth measuring whether cross-domain context is needed in addition to per-domain. Defer until test cycles.
+- **Operator-facing display.** Historical context informs synthesis weighting but is not directly user-facing in heartbeat emails. Worth measuring whether operators benefit from explicit visibility into “DeepSeek’s historical patterns this cycle.” Currently audit-log only.
+- **Model deprecation.** DeepSeek’s lifecycle aligns with the v3.7.1 spec’s §27 open variables. Currently `deepseek-v4-pro`; future model versions will require prompt and schema verification. Track via §28 quarterly model audit.
+- **Pattern drift over time.** As DeepSeek’s training updates, the historical patterns it surfaces may shift. The framework should compare historical-context output for the same domain across model versions to detect drift. Captured in §28 quarterly bias audit input.
+- **Cost projection.** ~$0.02/call × 16 calls/day = ~$0.32/day = ~$10/month for collection-tier. Plus DeepSeek-as-reflective-synthesizer (~$0.20-0.40/cycle × 2 cycles/day = ~$12-24/month). Total DeepSeek API cost: ~$22-34/month. Significantly below v1 estimate which included Tavily and was ~$25-30/month before. v2 is comparable or cheaper.
+
+================================================================================
+
+## CONFIGURATION VARIABLES (set by §30E mapping per acquisition)
+
+- `deepseek_historical_model` — default `deepseek-v4-pro`, configurable
+- `reasoning_effort` — default `high`
+- `thinking_enabled` — default `True`
+- `max_tokens` — default 16384
+- `max_validation_retries` — default 1
+- `historical_call_timeout_seconds` — default 90
+- `enable_historical_context_layer` — default `ON`; operators may disable per acquisition if synthesis weighting consistently shows no value from this layer
+
+================================================================================
+
+## RELATION TO v1
+
+`orchestra_deepseek_collection.md` (v1) is preserved as reference material in `/mnt/user-data/outputs/`. v1 implements Tavily-backed Eastern-source current collection. v2 (this file) implements training-data-priors historical-context. Both files share the §06B compliance principles and the integration patterns. They differ in role.
+
+**If a future architectural review reconsiders the puller-effect resolution and wants a fifth real-time Eastern-source voice in collection, v1 is the deployment-ready candidate.** This is not the current direction per the v3.7.1 decisions document.
+
+================================================================================
+
+End of DEEPSEEK COLLECTION LAYER v2 specification.
